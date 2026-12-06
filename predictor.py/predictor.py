@@ -1,170 +1,190 @@
-"""Breakout prediction for the Undervisited Radar snapshots.
+"""Breakout forecasting for the Undervisited Radar competition.
 
-A snapshot lists simulated Roblox games. Any game still under 25,000
-total visits is a candidate; it breaks out if its visits reach 100,000
-by the end of the 30 days after the snapshot. This module scores every
-candidate and returns the ranked shortlist (strongest first, at most
-ten ids), or an empty list for a snapshot where nothing looks close
-to breaking out.
+Reads one snapshot (a dict with a "games" list) and returns a ranked
+shortlist of at most 10 eligible game ids most likely to reach 100,000
+visits within the 30 days after the snapshot.
 
-The scoring blends two small models that were fitted beforehand on
-the competition's twelve practice snapshots, whose day-30 outcomes
-ship in the kit's reference files:
+Method: two models fitted offline on the 12 public practice snapshots,
+using 22 per-game features (see features() below):
+  * ridge regression (lambda 10) predicting log1p(day-30 visits);
+  * logistic regression (L2 3.0) predicting P(breakout).
+A game is ranked by predicted_visits * (0.25 + P_breakout) and is only
+listed when its predicted day-30 visits reach 50,000. When even the
+best predicted day-30 visits in the snapshot are under 55,000, the
+answer is an empty list. A second empty-list rule guards no-breakout
+weeks: when fewer than 30 eligible games reach P_breakout 0.5, the
+week has too little broad support for a breakout and the answer is
+empty too. (On the 12 practice snapshots that rule empties one of
+the three no-breakout weeks and leaves every breakout week untouched;
+the other two no-breakout weeks look hotter than a real quiet
+breakout week on every signal we tested, so no snapshot-level rule
+can empty them without also emptying real breakout weeks.)
+That second rule only applies to full-size snapshots (at least 50
+eligible games), so tiny toy snapshots such as the sponsor example
+are unaffected.
 
-* a ridge regression that predicts the logarithm of a game's day-30
-  visits from 22 features describing its last two weeks, and
-* a logistic regression that predicts the probability of a breakout
-  from the same features.
-
-A candidate's ordering key is predicted_visits * (0.25 + p_breakout).
-Candidates are only listed when their predicted day-30 visits reach
-50,000; when even the best prediction in a snapshot stays under
-55,000 the week is treated as a no-breakout week and the shortlist is
-empty. The fitted weights live in weights.json beside this file.
-
-Everything here is deterministic: fixed weights, no randomness, no
-clock, standard library only.
+Pure Python standard library, deterministic, no clock, no network.
 """
 
 import json
 import math
 import os
+import statistics
 
-VISIT_CAP = 25_000          # candidates must sit below this many visits
-BREAKOUT_AT = 100_000       # visits that define a breakout at day 30
-LIST_FLOOR = 50_000.0       # predicted visits needed to make the list
-QUIET_WEEK_CEILING = 55_000.0  # best prediction under this -> empty list
-LIST_SIZE = 10
+_WEIGHTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "weights.json")
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(_HERE, "weights.json"), "r", encoding="utf-8") as _fh:
+with open(_WEIGHTS_PATH, "r", encoding="utf-8") as _fh:
     _W = json.load(_fh)
 
+RIDGE_W = _W["ridge_w"]
+RIDGE_YM = _W["ridge_ym"]
+RIDGE_MU = _W["ridge_mu"]
+RIDGE_SD = _W["ridge_sd"]
+LOG_W = _W["log_w"]
+LOG_B = _W["log_b"]
+LOG_MU = _W["log_mu"]
+LOG_SD = _W["log_sd"]
 
-def _line_slope(xs, ys):
-    """Slope of the least-squares line through the points (xs, ys)."""
+ELIGIBLE_VISITS = 25000
+BREAKOUT_VISITS = 100000
+MIN_PREDICTED = 50000
+EMPTY_IF_BEST_BELOW = 55000
+MIN_STRONG_CANDIDATES = 30  # eligible games with P_breakout >= 0.5
+MIN_GAMES_FOR_SUPPORT_GATE = 50  # apply the support gate only to full weeks
+MAX_PICKS = 10
+
+
+def _mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
+
+
+def _slope(xs, ys):
+    """Least-squares slope of ys on xs; 0.0 when it is not defined."""
     n = len(xs)
     if n < 2:
         return 0.0
-    mean_x = sum(xs) / n
-    mean_y = sum(ys) / n
-    spread = sum((x - mean_x) ** 2 for x in xs)
-    if spread == 0:
-        return 0.0
-    return sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / spread
+    mx = _mean(xs)
+    my = _mean(ys)
+    num = 0.0
+    den = 0.0
+    for x, y in zip(xs, ys):
+        dx = x - mx
+        num += dx * (y - my)
+        den += dx * dx
+    return num / den if den > 0 else 0.0
 
 
-def _middle(values):
-    ordered = sorted(values)
-    n = len(ordered)
-    half = n // 2
-    if n % 2:
-        return ordered[half]
-    return (ordered[half - 1] + ordered[half]) / 2.0
+def features(game, median_last3):
+    """The 22 features, in the order the model was fitted on."""
+    daily = [float(v) for v in game.get("daily_visits", [])]
+    n = len(daily)
+    last3 = daily[-3:] if n >= 3 else daily[:]
+    last7 = daily[-7:] if n >= 7 else daily[:]
+    first7 = daily[:7]
+    visits = float(game.get("visits", 0))
+    favorites = float(game.get("favorites", 0))
+    session = float(game.get("avg_session_min", 0.0))
+    dsr = int(game.get("days_since_release", 1))
 
+    mean3 = _mean(last3)
+    mean7 = _mean(last7)
+    mean_first7 = _mean(first7)
 
-def game_features(game, median_recent):
-    """The 22 model features for one game, in the fitted order."""
-    daily = [float(v) for v in game["daily_visits"]]
-    if len(daily) < 14:
-        # A series shorter than the window means the game launched
-        # inside it; the brief counts the days before release as 0,
-        # so pad at the front rather than shifting the recent days.
-        daily = [0.0] * (14 - len(daily)) + daily
-    recent3 = sum(daily[-3:]) / 3.0
-    recent7 = sum(daily[-7:]) / 7.0
-    first7 = sum(daily[:7]) / 7.0
-    yesterday = daily[-1]
+    f1 = math.log1p(mean3)
+    f2 = math.log1p(mean7)
+    f3 = math.log1p(daily[-1]) if n else 0.0
 
-    live_days = [i for i, v in enumerate(daily) if v > 0]
-    if len(live_days) >= 4:
-        trend = _line_slope(live_days, [math.log(daily[i]) for i in live_days])
+    # 4: log-linear slope over days with visits > 0 (0 if < 4 such days)
+    pos_idx = [i for i, v in enumerate(daily) if v > 0]
+    if len(pos_idx) >= 4:
+        f4 = _slope([float(i) for i in pos_idx],
+                    [math.log(daily[i]) for i in pos_idx])
     else:
-        trend = 0.0
-    week_trend = _line_slope(range(7), [math.log(max(v, 1.0)) for v in daily[-7:]])
+        f4 = 0.0
 
-    peak_ratio = max(daily) / max(recent7, 1.0)
-    variance7 = sum((v - recent7) ** 2 for v in daily[-7:]) / 7.0
-    wobble = math.sqrt(variance7) / max(recent7, 1.0)
+    # 5: same slope over the last 7 days, using log(max(v, 1))
+    f5 = _slope([float(i) for i in range(len(last7))],
+                [math.log(max(v, 1.0)) for v in last7])
 
-    visits = game["visits"]
-    multiple_needed = (BREAKOUT_AT - visits) / max(30.0 * recent3, 1.0)
-    log_multiple = math.log(max(multiple_needed, 1e-3))
-    fav_pct = game["favorites"] / max(visits, 1) * 100.0
-    session = float(game["avg_session_min"])
-    age = game["days_since_release"]
+    f6 = math.log1p(visits)
+    f7 = favorites / max(visits, 1.0) * 100.0
+    f8 = session
+    f9 = math.log1p(float(dsr))
+    f10 = max(daily) / max(mean7, 1.0) if n else 0.0
+    if last7:
+        var7 = sum((v - mean7) ** 2 for v in last7) / len(last7)
+        f11 = math.sqrt(var7) / max(mean7, 1.0)
+    else:
+        f11 = 0.0
+    gap = float(BREAKOUT_VISITS) - visits
+    f12 = math.log(max(gap / max(30.0 * mean3, 1.0), 1e-3))
+    f13 = mean7 / max(mean_first7, 1.0)
+    f14 = mean3 / max(median_last3, 1.0)
+    f15 = float(len(pos_idx))
+    f16 = f1 * f4
+    f17 = f1 * (1.0 if dsr <= 14 else 0.0)
+    f18 = f4 * f8
+    f19 = f8 * f1
+    f20 = f1 - f12
+    if n >= 3:
+        f21 = 1.0 if (daily[-1] > daily[-2] > daily[-3]) else 0.0
+    else:
+        f21 = 0.0
+    f22 = sum(last3) / max(sum(daily), 1.0)
 
-    log_recent = math.log1p(recent3)
-    just_launched = 1.0 if age <= 14 else 0.0
-    rising_streak = 1.0 if daily[-1] > daily[-2] > daily[-3] else 0.0
-    late_share = sum(daily[-3:]) / max(sum(daily), 1.0)
-
-    return [
-        log_recent,
-        math.log1p(recent7),
-        math.log1p(yesterday),
-        trend,
-        week_trend,
-        math.log1p(visits),
-        fav_pct,
-        session,
-        math.log1p(age),
-        peak_ratio,
-        wobble,
-        log_multiple,
-        recent7 / max(first7, 1.0),
-        recent3 / max(median_recent, 1.0),
-        float(len(live_days)),
-        log_recent * trend,
-        log_recent * just_launched,
-        trend * session,
-        session * log_recent,
-        log_recent - log_multiple,
-        rising_streak,
-        late_share,
-    ]
+    return [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10,
+            f11, f12, f13, f14, f15, f16, f17, f18, f19, f20,
+            f21, f22]
 
 
-def _standardised_dot(features, weights, means, scales):
-    return sum(
-        w * ((value - mean) / scale)
-        for w, value, mean, scale in zip(weights, features, means, scales)
+def _predict(feats):
+    """Return (predicted day-30 visits, P(breakout)) for one feature row."""
+    z_ridge = [(f - mu) / sd for f, mu, sd in zip(feats, RIDGE_MU, RIDGE_SD)]
+    log_pred = RIDGE_YM + sum(w * z for w, z in zip(RIDGE_W, z_ridge))
+    pred_visits = math.expm1(log_pred)
+    z_log = [(f - mu) / sd for f, mu, sd in zip(feats, LOG_MU, LOG_SD)]
+    z = LOG_B + sum(w * x for w, x in zip(LOG_W, z_log))
+    if z >= 0:
+        p = 1.0 / (1.0 + math.exp(-z))
+    else:
+        ez = math.exp(z)
+        p = ez / (1.0 + ez)
+    return pred_visits, p
+
+
+def shortlist(snapshot):
+    """Rank the eligible games of one snapshot; at most 10 ids."""
+    games = snapshot.get("games", []) if isinstance(snapshot, dict) else []
+    eligible = [g for g in games
+                if isinstance(g, dict) and g.get("visits", 0) < ELIGIBLE_VISITS]
+    if not eligible:
+        return []
+
+    median_last3 = statistics.median(
+        [_mean([float(v) for v in g.get("daily_visits", [])[-3:]])
+         for g in eligible]
     )
 
+    scored = []
+    best_pred = 0.0
+    strong = 0
+    for game in eligible:
+        feats = features(game, median_last3)
+        pred_visits, p_break = _predict(feats)
+        if pred_visits > best_pred:
+            best_pred = pred_visits
+        if p_break >= 0.5:
+            strong += 1
+        if pred_visits >= MIN_PREDICTED:
+            key = pred_visits * (0.25 + p_break)
+            scored.append((key, game["id"]))
 
-def predicted_visits(features):
-    log_value = _standardised_dot(
-        features, _W["ridge_w"], _W["ridge_mu"], _W["ridge_sd"]
-    ) + _W["ridge_ym"]
-    return math.expm1(log_value)
-
-
-def breakout_probability(features):
-    z = _standardised_dot(
-        features, _W["log_w"], _W["log_mu"], _W["log_sd"]
-    ) + _W["log_b"]
-    if z >= 60:
-        return 1.0
-    if z <= -60:
-        return 0.0
-    return 1.0 / (1.0 + math.exp(-z))
-
-
-def shortlist(games):
-    """Rank a snapshot's candidate games; strongest breakout first."""
-    candidates = [g for g in games if g["visits"] < VISIT_CAP]
-    if not candidates:
+    if best_pred < EMPTY_IF_BEST_BELOW:
         return []
-    median_recent = _middle(
-        [sum(g["daily_visits"][-3:]) / 3.0 for g in candidates]
-    )
-    rows = []
-    for game in candidates:
-        feats = game_features(game, median_recent)
-        visits = predicted_visits(feats)
-        chance = breakout_probability(feats)
-        rows.append((game["id"], visits, visits * (0.25 + chance)))
-    if max(row[1] for row in rows) < QUIET_WEEK_CEILING:
+    if len(eligible) >= MIN_GAMES_FOR_SUPPORT_GATE and \
+            strong < MIN_STRONG_CANDIDATES:
         return []
-    rows.sort(key=lambda row: (-row[2], row[0]))
-    return [gid for gid, visits, _key in rows if visits >= LIST_FLOOR][:LIST_SIZE]
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [gid for _, gid in scored[:MAX_PICKS]]
